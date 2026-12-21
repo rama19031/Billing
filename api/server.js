@@ -6,13 +6,13 @@ const TURSO_URL = (process.env.TURSO_DATABASE_URL || '')
   .replace(/\/$/, '');
 const TURSO_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 const QIOSPAY_API_KEY = (process.env.QIOSPAY_API_KEY || '').trim();
+const ADMIN_KEY = (process.env.ADMIN_KEY || '').trim();
 const QIOSPAY_BASE = 'https://my.qiospay.com/v1';
 
 const INITIAL_BONUS = 1000;
 const FIXED_TOPUP = 5000;
 const COST_PER_PORT_PER_HOUR = 6;
 
-// Helper eksekusi SQL ke Turso via HTTP Pipeline API (tanpa npm install)
 async function tursoExec(sql, args = []) {
   const formattedArgs = args.map((val) => {
     if (val === null || val === undefined) return { type: 'null' };
@@ -54,8 +54,7 @@ async function tursoExec(sql, args = []) {
     cols.forEach((col, i) => {
       const cell = r[i];
       if (!cell || cell.type === 'null') obj[col] = null;
-      else if (cell.type === 'integer') obj[col] = Number(cell.value);
-      else if (cell.type === 'float') obj[col] = Number(cell.value);
+      else if (cell.type === 'integer' || cell.type === 'float') obj[col] = Number(cell.value);
       else obj[col] = cell.value;
     });
     return obj;
@@ -114,6 +113,12 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function isAdminAuthorized(req) {
+  if (!ADMIN_KEY) return false;
+  const authHeader = String(req.headers['x-admin-key'] || '').trim();
+  return authHeader === ADMIN_KEY;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -129,12 +134,210 @@ function readBody(req) {
   });
 }
 
+const ADMIN_HTML = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Olympus Node • Admin Billing</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0B1020; color: #E2E8F0; padding: 16px; }
+    .container { max-width: 720px; margin: 0 auto; }
+    .card { background: #13182B; border: 1px solid #2E274D; border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+    h1 { margin: 0 0 6px; font-size: 20px; color: #FFFFFF; }
+    .sub { color: #94A3B8; font-size: 13px; margin-bottom: 12px; }
+    input { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #334155; background: #060913; color: #FFFFFF; font-size: 14px; }
+    button { background: #7C3AED; color: #FFFFFF; border: none; padding: 10px 14px; border-radius: 10px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button:hover { background: #6D28D9; }
+    button.sec { background: #1E293B; border: 1px solid #334155; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .user-item { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 12px; background: #0B1020; border: 1px solid #1E293B; border-radius: 10px; margin-bottom: 8px; }
+    .did { font-family: monospace; font-size: 12.5px; color: #A78BFA; word-break: break-all; }
+    .bal { font-size: 16px; font-weight: 700; color: #34D399; }
+    .time { font-size: 11px; color: #64748B; }
+    .edit-box { display: flex; gap: 6px; align-items: center; }
+    .edit-box input { width: 110px; padding: 7px 10px; font-size: 13px; }
+    .msg { font-size: 13px; margin-top: 8px; color: #38BDF8; }
+    .err { color: #F87171; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card" id="loginCard">
+      <h1>Olympus Node Admin</h1>
+      <div class="sub">Masukkan ADMIN_KEY untuk melihat & mengedit saldo ANDROID_ID.</div>
+      <div class="row">
+        <input type="password" id="adminKeyInput" placeholder="Masukkan ADMIN_KEY..." />
+        <button onclick="login()">Masuk</button>
+      </div>
+      <div class="msg err" id="loginMsg"></div>
+    </div>
+
+    <div id="panel" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <h1>Kelola Saldo User</h1>
+            <div class="sub" id="summaryText">Memuat data...</div>
+          </div>
+          <div class="row">
+            <button class="sec" onclick="loadUsers()">↻ Refresh</button>
+            <button class="sec" onclick="logout()">Keluar</button>
+          </div>
+        </div>
+        <input type="text" id="searchInput" placeholder="Cari ANDROID_ID..." oninput="renderUsers()" />
+        <div class="msg" id="statusMsg"></div>
+      </div>
+
+      <div id="userList"></div>
+    </div>
+  </div>
+
+  <script>
+    let allUsers = [];
+    let adminKey = localStorage.getItem('olympus_admin_key') || '';
+
+    function showMsg(text, isErr = false) {
+      const el = document.getElementById('statusMsg');
+      el.textContent = text;
+      el.className = isErr ? 'msg err' : 'msg';
+    }
+
+    async function login() {
+      const val = document.getElementById('adminKeyInput').value.trim();
+      if (!val) return;
+      adminKey = val;
+      const ok = await loadUsers();
+      if (ok) {
+        localStorage.setItem('olympus_admin_key', adminKey);
+        document.getElementById('loginCard').classList.add('hidden');
+        document.getElementById('panel').classList.remove('hidden');
+      } else {
+        document.getElementById('loginMsg').textContent = 'ADMIN_KEY salah atau belum diatur di Vercel.';
+      }
+    }
+
+    function logout() {
+      localStorage.removeItem('olympus_admin_key');
+      adminKey = '';
+      document.getElementById('panel').classList.add('hidden');
+      document.getElementById('loginCard').classList.remove('hidden');
+      document.getElementById('loginMsg').textContent = '';
+    }
+
+    async function loadUsers() {
+      const resp = await fetch('/api/admin/users', {
+        headers: { 'x-admin-key': adminKey }
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      allUsers = data.users || [];
+      document.getElementById('summaryText').textContent = 'Total perangkat terdaftar: ' + allUsers.length;
+      renderUsers();
+      return true;
+    }
+
+    function renderUsers() {
+      const q = document.getElementById('searchInput').value.trim().toLowerCase();
+      const filtered = allUsers.filter(u => u.device_id.toLowerCase().includes(q));
+      const container = document.getElementById('userList');
+      if (filtered.length === 0) {
+        container.innerHTML = '<div class="card"><div class="sub">Tidak ada data ANDROID_ID ditemukan.</div></div>';
+        return;
+      }
+      container.innerHTML = filtered.map(u => {
+        const dt = u.updated_at ? new Date(u.updated_at).toLocaleString('id-ID') : '-';
+        return \`
+          <div class="user-item">
+            <div>
+              <div class="did">\${u.device_id}</div>
+              <div class="bal">Rp\${u.balance.toLocaleString('id-ID')}</div>
+              <div class="time">Update: \${dt}</div>
+            </div>
+            <div class="edit-box">
+              <input type="number" id="bal-\${u.device_id}" value="\${u.balance}" min="0" />
+              <button onclick="saveBalance('\${u.device_id}')">Simpan</button>
+            </div>
+          </div>
+        \`;
+      }).join('');
+    }
+
+    async function saveBalance(deviceId) {
+      const input = document.getElementById('bal-' + deviceId);
+      const newBalance = Number(input.value);
+      if (!Number.isFinite(newBalance) || newBalance < 0) {
+        showMsg('Nominal saldo tidak valid!', true);
+        return;
+      }
+      showMsg('Menyimpan saldo...');
+      const resp = await fetch('/api/admin/update-balance', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-key': adminKey
+        },
+        body: JSON.stringify({ device_id: deviceId, balance: Math.floor(newBalance) })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showMsg(data.error || 'Gagal menyimpan saldo', true);
+        return;
+      }
+      showMsg('Saldo ' + deviceId + ' berhasil diubah ke Rp' + data.balance.toLocaleString('id-ID'));
+      loadUsers();
+    }
+
+    if (adminKey) {
+      document.getElementById('adminKeyInput').value = adminKey;
+      login();
+    }
+  </script>
+</body>
+</html>`;
+
 module.exports = async (req, res) => {
   const url = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
 
   try {
     if (req.method === 'GET' && url.pathname === '/') {
       return sendJson(res, 200, { ok: true, service: 'Olympus Node Billing (Turso)' });
+    }
+
+    // HALAMAN WEB ADMIN PANEL
+    if (req.method === 'GET' && url.pathname === '/admin') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.end(ADMIN_HTML);
+    }
+
+    // API ADMIN: AMBIL SEMUA USER & SALDO
+    if (req.method === 'GET' && url.pathname === '/api/admin/users') {
+      if (!isAdminAuthorized(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      await ensureSchema();
+      const result = await tursoExec(
+        'SELECT device_id, balance, created_at, updated_at FROM users ORDER BY updated_at DESC'
+      );
+      return sendJson(res, 200, { users: result.rows });
+    }
+
+    // API ADMIN: UPDATE SALDO USER
+    if (req.method === 'POST' && url.pathname === '/api/admin/update-balance') {
+      if (!isAdminAuthorized(req)) return sendJson(res, 401, { error: 'Unauthorized' });
+      const body = await readBody(req);
+      const deviceId = String(body.device_id || '').trim();
+      const balance = Math.max(0, Math.floor(Number(body.balance)));
+      if (!deviceId || !Number.isFinite(balance)) {
+        return sendJson(res, 400, { error: 'device_id dan balance valid wajib diisi' });
+      }
+      await getOrCreateUser(deviceId);
+      await tursoExec(
+        'UPDATE users SET balance = ?, updated_at = ? WHERE device_id = ?',
+        [balance, new Date().toISOString(), deviceId]
+      );
+      return sendJson(res, 200, { ok: true, device_id: deviceId, balance });
     }
 
     // 1. CEK SALDO (Auto-bonus Rp1.000 khusus device baru)
